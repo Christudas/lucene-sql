@@ -2,7 +2,9 @@
 // This does NOT weight-merge tensors. Instead it creates an ensemble manifest
 // and queries the component models, then synthesizes a single final answer.
 //
-// Requires llama.cpp (llama.h + libllama) and pthread.
+// Requires llama.cpp (llama.h + libllama) and native threads:
+// - Windows: CreateThread
+// - POSIX: pthread
 #pragma once
 
 #include <stddef.h>

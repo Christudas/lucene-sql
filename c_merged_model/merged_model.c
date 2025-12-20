@@ -4,14 +4,66 @@
 
 #include "merged_model.h"
 
-#include <errno.h>
-#include <pthread.h>
+#include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 // llama.cpp C API
 #include "llama.h"
+
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  include <process.h>
+#  include <windows.h>
+typedef struct mm_thread {
+  HANDLE h;
+  unsigned id;
+} mm_thread;
+typedef struct mm_thread_start {
+  void *(*fn)(void *);
+  void *arg;
+} mm_thread_start;
+static unsigned __stdcall mm_win_thread_trampoline(void *p) {
+  mm_thread_start *s = (mm_thread_start *)p;
+  void *(*fn)(void *) = s->fn;
+  void *arg = s->arg;
+  free(s);
+  (void)fn(arg);
+  return 0;
+}
+static int mm_thread_create(mm_thread *t, void *(*fn)(void *), void *arg) {
+  mm_thread_start *s = (mm_thread_start *)malloc(sizeof(*s));
+  if (!s) return -1;
+  s->fn = fn;
+  s->arg = arg;
+  t->h = (HANDLE)_beginthreadex(NULL, 0, mm_win_thread_trampoline, s, 0, &t->id);
+  if (!t->h) {
+    free(s);
+    return -1;
+  }
+  return 0;
+}
+static int mm_thread_join(mm_thread *t) {
+  if (!t || !t->h) return -1;
+  WaitForSingleObject(t->h, INFINITE);
+  CloseHandle(t->h);
+  t->h = NULL;
+  return 0;
+}
+#else
+#  include <pthread.h>
+typedef struct mm_thread {
+  pthread_t th;
+} mm_thread;
+static int mm_thread_create(mm_thread *t, void *(*fn)(void *), void *arg) {
+  return pthread_create(&t->th, NULL, fn, arg);
+}
+static int mm_thread_join(mm_thread *t) {
+  return pthread_join(t->th, NULL);
+}
+#endif
 
 typedef struct mm_manifest {
   char *phi_path;
@@ -30,30 +82,61 @@ static char *mm_strdup(const char *s) {
   return out;
 }
 
+static int mm_json_write_escaped(FILE *f, const char *s) {
+  if (!f) return -1;
+  if (!s) s = "";
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    unsigned char c = *p;
+    switch (c) {
+      case '\"':
+        if (fputs("\\\"", f) < 0) return -1;
+        break;
+      case '\\':
+        if (fputs("\\\\", f) < 0) return -1;
+        break;
+      case '\b':
+        if (fputs("\\b", f) < 0) return -1;
+        break;
+      case '\f':
+        if (fputs("\\f", f) < 0) return -1;
+        break;
+      case '\n':
+        if (fputs("\\n", f) < 0) return -1;
+        break;
+      case '\r':
+        if (fputs("\\r", f) < 0) return -1;
+        break;
+      case '\t':
+        if (fputs("\\t", f) < 0) return -1;
+        break;
+      default:
+        if (c < 0x20) {
+          // Control characters -> \u00XX
+          if (fprintf(f, "\\u%04x", (unsigned)c) < 0) return -1;
+        } else {
+          if (fputc((int)c, f) == EOF) return -1;
+        }
+        break;
+    }
+  }
+  return 0;
+}
+
 static int mm_write_manifest_json(const char *path, const mm_manifest *m) {
   FILE *f = fopen(path, "wb");
   if (!f) return -1;
-  // Simple JSON writer; escapes are minimal (paths with quotes will break).
-  // Keep this minimal: users can avoid quotes/backslashes in paths.
   int rc = 0;
-  if (fprintf(
-          f,
-          "{\n"
-          "  \"models\": {\n"
-          "    \"phi\": \"%s\",\n"
-          "    \"qwen\": \"%s\",\n"
-          "    \"deepseek\": \"%s\"\n"
-          "  },\n"
-          "  \"synthesizer_index\": %d,\n"
-          "  \"weights\": [%.6f, %.6f, %.6f]\n"
-          "}\n",
-          m->phi_path ? m->phi_path : "",
-          m->qwen_path ? m->qwen_path : "",
-          m->deepseek_path ? m->deepseek_path : "",
-          m->synthesizer_index,
-          m->weights[0],
-          m->weights[1],
-          m->weights[2]) < 0) {
+  if (fputs("{\n  \"models\": {\n    \"phi\": \"", f) < 0) rc = -1;
+  if (rc == 0 && mm_json_write_escaped(f, m->phi_path) != 0) rc = -1;
+  if (rc == 0 && fputs("\",\n    \"qwen\": \"", f) < 0) rc = -1;
+  if (rc == 0 && mm_json_write_escaped(f, m->qwen_path) != 0) rc = -1;
+  if (rc == 0 && fputs("\",\n    \"deepseek\": \"", f) < 0) rc = -1;
+  if (rc == 0 && mm_json_write_escaped(f, m->deepseek_path) != 0) rc = -1;
+  if (rc == 0 && fprintf(f, "\"\n  },\n  \"synthesizer_index\": %d,\n  \"weights\": [%.6f, %.6f, %.6f]\n}\n",
+                          m->synthesizer_index,
+                          m->weights[0],
+                          m->weights[1],
+                          m->weights[2]) < 0) {
     rc = -1;
   }
   fclose(f);
@@ -136,14 +219,15 @@ int mm_merge(const mm_merge_opts *opts) {
     return 3;
   }
 
-  pthread_t th;
-  if (pthread_create(&th, NULL, mm_merge_thread_main, &a) != 0) {
+  mm_thread th;
+  memset(&th, 0, sizeof(th));
+  if (mm_thread_create(&th, mm_merge_thread_main, &a) != 0) {
     free(a.manifest.phi_path);
     free(a.manifest.qwen_path);
     free(a.manifest.deepseek_path);
     return 4;
   }
-  pthread_join(th, NULL);
+  mm_thread_join(&th);
 
   free(a.manifest.phi_path);
   free(a.manifest.qwen_path);
@@ -187,8 +271,8 @@ static const char *mm_skip_ws(const char *p) {
 }
 
 static char *mm_parse_json_string_after_key(const char *json, const char *key) {
-  // Extremely small parser: finds "key" then next ":" then quoted string.
-  // Not robust; designed for the exact manifest format we write.
+  // Extremely small parser: finds "key" then next ":" then quoted JSON string.
+  // Designed for the exact manifest format we write.
   const char *p = strstr(json, key);
   if (!p) return NULL;
   p = strchr(p, ':');
@@ -197,14 +281,45 @@ static char *mm_parse_json_string_after_key(const char *json, const char *key) {
   p = mm_skip_ws(p);
   if (*p != '\"') return NULL;
   p++;
-  const char *q = strchr(p, '\"');
-  if (!q) return NULL;
-  size_t n = (size_t)(q - p);
-  char *out = (char *)malloc(n + 1);
-  if (!out) return NULL;
-  memcpy(out, p, n);
-  out[n] = 0;
-  return out;
+  mm_sb sb = {0};
+  while (*p) {
+    if (*p == '\"') {
+      // end of string
+      return sb.buf ? sb.buf : mm_strdup("");
+    }
+    if (*p == '\\') {
+      p++;
+      if (!*p) break;
+      char outc = 0;
+      switch (*p) {
+        case '\"': outc = '\"'; break;
+        case '\\': outc = '\\'; break;
+        case '/': outc = '/'; break;
+        case 'b': outc = '\b'; break;
+        case 'f': outc = '\f'; break;
+        case 'n': outc = '\n'; break;
+        case 'r': outc = '\r'; break;
+        case 't': outc = '\t'; break;
+        // \uXXXX not supported (not needed for file paths)
+        default: outc = *p; break;
+      }
+      char tmp[2] = {outc, 0};
+      if (mm_sb_append(&sb, tmp) != 0) {
+        free(sb.buf);
+        return NULL;
+      }
+      p++;
+      continue;
+    }
+    char tmp[2] = {*p, 0};
+    if (mm_sb_append(&sb, tmp) != 0) {
+      free(sb.buf);
+      return NULL;
+    }
+    p++;
+  }
+  free(sb.buf);
+  return NULL;
 }
 
 static int mm_parse_json_int_after_key(const char *json, const char *key, int *out) {
@@ -231,6 +346,9 @@ static int mm_load_manifest(const char *manifest_path, mm_manifest *out) {
   out->qwen_path = mm_parse_json_string_after_key(json, "\"qwen\"");
   out->deepseek_path = mm_parse_json_string_after_key(json, "\"deepseek\"");
   if (!out->phi_path || !out->qwen_path || !out->deepseek_path) {
+    free(out->phi_path);
+    free(out->qwen_path);
+    free(out->deepseek_path);
     free(json);
     return -1;
   }
