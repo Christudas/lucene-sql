@@ -32,6 +32,7 @@ endif()
 if (NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(merged_cli PRIVATE Threads::Threads)
+  target_link_libraries(merged_cli PRIVATE m)
 endif()
 
 if (WIN32)

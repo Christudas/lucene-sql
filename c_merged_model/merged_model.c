@@ -73,6 +73,16 @@ typedef struct mm_manifest {
   float weights[3];
 } mm_manifest;
 
+typedef struct mm_sb {
+  char *buf;
+  size_t len;
+  size_t cap;
+} mm_sb;
+
+static int mm_sb_grow(mm_sb *sb, size_t add);
+static int mm_sb_append(mm_sb *sb, const char *s);
+static int mm_sb_appendf(mm_sb *sb, const char *fmt, ...);
+
 static char *mm_strdup(const char *s) {
   if (!s) return NULL;
   size_t n = strlen(s);
@@ -372,12 +382,6 @@ static void mm_free_manifest(mm_manifest *m) {
   memset(m, 0, sizeof(*m));
 }
 
-typedef struct mm_sb {
-  char *buf;
-  size_t len;
-  size_t cap;
-} mm_sb;
-
 static int mm_sb_grow(mm_sb *sb, size_t add) {
   size_t need = sb->len + add + 1;
   if (need <= sb->cap) return 0;
@@ -414,6 +418,7 @@ static char *mm_generate_once(const char *model_path, const char *prompt, int ma
   struct llama_model_params mp = llama_model_default_params();
   struct llama_model *model = llama_model_load_from_file(model_path, mp);
   if (!model) return NULL;
+  const struct llama_vocab *vocab = llama_model_get_vocab(model);
 
   struct llama_context_params cp = llama_context_default_params();
   cp.n_ctx = 4096;
@@ -433,7 +438,7 @@ static char *mm_generate_once(const char *model_path, const char *prompt, int ma
     return NULL;
   }
 
-  int n_tokens = llama_tokenize(model, prompt, n_prompt, tokens, n_tok_cap, true, false);
+  int n_tokens = llama_tokenize(vocab, prompt, n_prompt, tokens, n_tok_cap, true, false);
   if (n_tokens < 0) {
     free(tokens);
     llama_free(ctx);
@@ -464,7 +469,7 @@ static char *mm_generate_once(const char *model_path, const char *prompt, int ma
   int cur_pos = n_tokens;
   for (int i = 0; i < max_tokens; i++) {
     const float *logits = llama_get_logits(ctx);
-    const int n_vocab = llama_n_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
     // Very small sampler: temperature + greedy if temperature <= 0.
     int next = 0;
     float best = logits[0];
@@ -499,11 +504,11 @@ static char *mm_generate_once(const char *model_path, const char *prompt, int ma
       }
     }
 
-    if (next == llama_token_eos(model)) break;
+    if (next == llama_vocab_eos(vocab)) break;
 
     // Convert token -> text piece
     char piece[512];
-    int n_piece = llama_token_to_piece(model, (llama_token)next, piece, (int)sizeof(piece), 0, false);
+    int n_piece = llama_token_to_piece(vocab, (llama_token)next, piece, (int)sizeof(piece), 0, false);
     if (n_piece > 0) {
       piece[n_piece] = 0;
       mm_sb_append(&out, piece);
